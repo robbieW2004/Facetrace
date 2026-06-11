@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "facetrace"
+version = "0.1.0"
+description = "Detect and track faces across image collections from the command line"
+requires-python = ">=3.10"
+dependencies = [
+    "click>=8.1",
+    "rich>=13.0",
+    "Pillow>=10.0",
+    "numpy>=1.24",
+    "scikit-learn>=1.3",
+    # face-recognition is listed in requirements.txt with install notes
+    # because it requires cmake + dlib (C++ build step)
+]
+
+[project.scripts]
+facetrace = "facetrace.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["facetrace*"]
