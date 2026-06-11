@@ -42,7 +42,7 @@ def cli():
 @click.option("--force", is_flag=True, help="Re-scan images that are already indexed.")
 def scan(directory: Path, model: str, force: bool):
     """Scan DIRECTORY and build a face index for all images found."""
-    from .detector import detect_faces, find_images
+    from .detector import detect_faces, find_images, get_exif_date
     from .storage import load_index, save_index, upsert_image
 
     images = find_images(directory)
@@ -80,7 +80,13 @@ def scan(directory: Path, model: str, force: bool):
         for path in to_scan:
             try:
                 faces = detect_faces(path, model=model)
-                upsert_image(index, str(path), faces)
+                upsert_image(
+                    index,
+                    str(path),
+                    faces,
+                    date=get_exif_date(path),
+                    mtime=path.stat().st_mtime,
+                )
                 total_faces += len(faces)
             except Exception as exc:
                 errors.append(f"{path.name}: {exc}")
@@ -112,7 +118,7 @@ def scan(directory: Path, model: str, force: bool):
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
 def info(directory: Path):
     """Show a summary of the face index for DIRECTORY."""
-    from .storage import index_path, load_index
+    from .storage import image_faces, index_path, load_index
 
     p = index_path(directory)
     if not p.exists():
@@ -125,8 +131,18 @@ def info(directory: Path):
     index = load_index(directory)
     images = index["images"]
     total_images = len(images)
-    total_faces = sum(len(f) for f in images.values())
-    with_faces = sum(1 for f in images.values() if f)
+    total_faces = sum(len(image_faces(v)) for v in images.values())
+    with_faces = sum(1 for v in images.values() if image_faces(v))
+
+    # Named identities
+    named = {k: v for k, v in index.get("labels", {}).items() if v}
+
+    # Date range from EXIF
+    dates = sorted(
+        v["date"]
+        for v in images.values()
+        if isinstance(v, dict) and v.get("date")
+    )
 
     table = Table(title="Face Index Summary", box=box.ROUNDED, show_header=False)
     table.add_column("Metric", style="bold")
@@ -135,6 +151,11 @@ def info(directory: Path):
     table.add_row("Images with faces", str(with_faces))
     table.add_row("Images without faces", str(total_images - with_faces))
     table.add_row("Total faces", str(total_faces))
+    if named:
+        table.add_row("Named identities", str(len(named)))
+    if dates:
+        table.add_row("Earliest photo", dates[0][:10])
+        table.add_row("Latest photo", dates[-1][:10])
     table.add_row("Index file", str(p))
     console.print(table)
 
@@ -149,7 +170,11 @@ def info(directory: Path):
 @click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
 def show(image: Path, model: str):
     """Detect and display faces found in a single IMAGE."""
-    from .detector import detect_faces
+    from .detector import detect_faces, get_exif_date
+
+    date = get_exif_date(image)
+    if date:
+        console.print(f"[dim]Photo date: {date[:10]}[/dim]")
 
     console.print(f"Detecting faces in [cyan]{image}[/cyan]…")
     faces = detect_faces(image, model=model)
@@ -158,10 +183,7 @@ def show(image: Path, model: str):
         console.print("[yellow]No faces detected.[/yellow]")
         return
 
-    table = Table(
-        title=f"{len(faces)} face(s) in {image.name}",
-        box=box.ROUNDED,
-    )
+    table = Table(title=f"{len(faces)} face(s) in {image.name}", box=box.ROUNDED)
     table.add_column("#", justify="right", style="dim")
     table.add_column("Top", justify="right")
     table.add_column("Left", justify="right")
@@ -174,15 +196,7 @@ def show(image: Path, model: str):
         b = face["box"]
         w = b["right"] - b["left"]
         h = b["bottom"] - b["top"]
-        table.add_row(
-            str(i),
-            str(b["top"]),
-            str(b["left"]),
-            str(b["bottom"]),
-            str(b["right"]),
-            str(w),
-            str(h),
-        )
+        table.add_row(str(i), str(b["top"]), str(b["left"]), str(b["bottom"]), str(b["right"]), str(w), str(h))
 
     console.print(table)
 
@@ -195,12 +209,7 @@ def show(image: Path, model: str):
 @cli.command()
 @click.argument("image", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option(
-    "--tolerance",
-    default=0.55,
-    show_default=True,
-    help="Match threshold (0.0–1.0). Lower = stricter.",
-)
+@click.option("--tolerance", default=0.55, show_default=True, help="Match threshold (0.0–1.0). Lower = stricter.")
 @click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
 def match(image: Path, directory: Path, tolerance: float, model: str):
     """Find images in DIRECTORY whose faces match those in IMAGE.
@@ -209,13 +218,10 @@ def match(image: Path, directory: Path, tolerance: float, model: str):
     """
     from .detector import detect_faces
     from .recognizer import find_matches
-    from .storage import index_path, load_index
+    from .storage import index_path, load_index, person_name
 
     if not index_path(directory).exists():
-        console.print(
-            "[yellow]No index found.[/yellow]  "
-            "Run [bold]facetrace scan <directory>[/bold] first."
-        )
+        console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
         return
 
     console.print(f"Detecting faces in query image [cyan]{image}[/cyan]…")
@@ -231,8 +237,7 @@ def match(image: Path, directory: Path, tolerance: float, model: str):
     )
 
     index = load_index(directory)
-    query_encodings = [f["encoding"] for f in query_faces]
-    results = find_matches(query_encodings, index, tolerance=tolerance, exclude_path=image)
+    results = find_matches([f["encoding"] for f in query_faces], index, tolerance=tolerance, exclude_path=image)
 
     if not results:
         console.print("[yellow]No matching faces found.[/yellow]")
@@ -240,13 +245,17 @@ def match(image: Path, directory: Path, tolerance: float, model: str):
 
     table = Table(title=f"{len(results)} match(es) found", box=box.ROUNDED)
     table.add_column("Image", style="cyan")
+    table.add_column("Identity", style="green")
+    table.add_column("Date", style="dim")
     table.add_column("Distance", justify="right")
-    table.add_column("Confidence", justify="right", style="green")
+    table.add_column("Confidence", justify="right")
 
     for r in results:
         dist = r["distance"]
         pct = max(0.0, (1.0 - dist / tolerance) * 100)
-        table.add_row(r["image"], f"{dist:.4f}", f"{pct:.1f}%")
+        identity = person_name(index, r.get("cluster_id"))
+        date_str = r["date"][:10] if r.get("date") else "—"
+        table.add_row(r["image"], identity, date_str, f"{dist:.4f}", f"[green]{pct:.1f}%[/green]")
 
     console.print(table)
 
@@ -258,31 +267,20 @@ def match(image: Path, directory: Path, tolerance: float, model: str):
 
 @cli.command()
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option(
-    "--eps",
-    default=0.5,
-    show_default=True,
-    help="Max Euclidean distance between encodings to be grouped together.",
-)
-@click.option(
-    "--min-samples",
-    default=1,
-    show_default=True,
-    help="Minimum faces required to form a cluster.",
-)
-def cluster(directory: Path, eps: float, min_samples: int):
+@click.option("--eps", default=0.5, show_default=True, help="Max distance between encodings to group together.")
+@click.option("--min-samples", default=1, show_default=True, help="Minimum faces to form a cluster.")
+@click.option("--no-save", is_flag=True, help="Display only — do not write cluster assignments to the index.")
+def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
     """Group every indexed face by identity using DBSCAN clustering.
 
-    Requires the directory to be indexed first with [bold]facetrace scan[/bold].
+    Cluster assignments are saved to the index automatically so that
+    [bold]label[/bold] and [bold]export-crops[/bold] can use them.
     """
     from .recognizer import cluster_faces
-    from .storage import index_path, load_index
+    from .storage import index_path, load_index, person_name, save_cluster_assignments, save_index
 
     if not index_path(directory).exists():
-        console.print(
-            "[yellow]No index found.[/yellow]  "
-            "Run [bold]facetrace scan <directory>[/bold] first."
-        )
+        console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
         return
 
     index = load_index(directory)
@@ -293,7 +291,7 @@ def cluster(directory: Path, eps: float, min_samples: int):
         return
 
     noise = clusters.pop(-1, [])
-    named = {k: v for k, v in sorted(clusters.items())}
+    named = dict(sorted(clusters.items()))
 
     summary = f"[green]{len(named)}[/green] identit{'ies' if len(named) != 1 else 'y'} detected"
     if noise:
@@ -305,24 +303,292 @@ def cluster(directory: Path, eps: float, min_samples: int):
         for f in faces:
             img_counts[f["image"]] = img_counts.get(f["image"], 0) + 1
 
-        unique_images = len(img_counts)
-        total = len(faces)
-        label = f"Person {cluster_id + 1}  —  {total} appearance(s) in {unique_images} image(s)"
+        # Date range
+        dates = sorted(f["date"] for f in faces if f.get("date"))
+        date_range = ""
+        if dates:
+            date_range = f"  [{dates[0][:10]}]" if dates[0] == dates[-1] else f"  [{dates[0][:10]} – {dates[-1][:10]}]"
 
-        table = Table(title=label, box=box.SIMPLE_HEAVY)
+        title = (
+            f"{person_name(index, cluster_id)}"
+            f"  —  {len(faces)} appearance(s) in {len(img_counts)} image(s)"
+            f"{date_range}"
+        )
+
+        table = Table(title=title, box=box.SIMPLE_HEAVY)
         table.add_column("Image", style="cyan")
         table.add_column("Appearances", justify="right", style="magenta")
+        table.add_column("Date", style="dim")
 
-        for img, count in sorted(img_counts.items()):
-            table.add_row(img, str(count))
+        for img_path, count in sorted(img_counts.items()):
+            img_date = next((f["date"][:10] for f in faces if f["image"] == img_path and f.get("date")), "—")
+            table.add_row(img_path, str(count), img_date)
 
         console.print(table)
 
     if noise:
         console.print(
             f"[dim]{len(noise)} face(s) not grouped (noise).  "
-            "Try lowering [bold]--eps[/bold] or setting [bold]--min-samples 1[/bold].[/dim]\n"
+            "Lower [bold]--eps[/bold] or set [bold]--min-samples 1[/bold] to include them.[/dim]\n"
         )
+
+    if not no_save:
+        save_cluster_assignments(index, {**named, -1: noise} if noise else named)
+        save_index(directory, index)
+        console.print("[dim]Cluster assignments saved. Use [bold]facetrace label[/bold] to name identities.[/dim]")
+
+
+# ---------------------------------------------------------------------------
+# label
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--set", "set_pair", nargs=2, type=str, metavar="PERSON NAME",
+              help="Assign a name to a person number (e.g. --set 1 Alice).")
+@click.option("--clear", "clear_num", type=int, metavar="PERSON",
+              help="Remove the label for a person number.")
+def label(directory: Path, set_pair: "tuple[str, str] | None", clear_num: "int | None"):
+    """View or edit identity labels for clustered faces.
+
+    Run [bold]facetrace cluster[/bold] first to create person numbers.
+
+    \b
+    Examples:
+      facetrace label ./photos                  # list all identities
+      facetrace label ./photos --set 1 Alice    # name Person 1 'Alice'
+      facetrace label ./photos --clear 1        # remove the label
+    """
+    from .storage import image_faces, index_path, load_index, save_index, set_label, person_name
+
+    if not index_path(directory).exists():
+        console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
+        return
+
+    index = load_index(directory)
+
+    if set_pair:
+        num_str, name = set_pair
+        try:
+            num = int(num_str)
+        except ValueError:
+            console.print(f"[red]PERSON must be a number, got '{num_str}'[/red]")
+            return
+        set_label(index, num - 1, name)
+        save_index(directory, index)
+        console.print(f"[green]Person {num} labelled as '{name}'.[/green]")
+        return
+
+    if clear_num is not None:
+        set_label(index, clear_num - 1, "")
+        save_index(directory, index)
+        console.print(f"[green]Label cleared for Person {clear_num}.[/green]")
+        return
+
+    # --- list mode ---
+    face_counts: dict["int | None", int] = {}
+    for img_data in index["images"].values():
+        for face in image_faces(img_data):
+            cid = face.get("cluster_id")
+            face_counts[cid] = face_counts.get(cid, 0) + 1
+
+    assigned_ids = sorted(cid for cid in face_counts if cid is not None and cid != -1)
+    unclustered = face_counts.get(None, 0) + face_counts.get(-1, 0)
+
+    if not assigned_ids and not unclustered:
+        console.print("[yellow]No faces in the index. Run [bold]facetrace scan[/bold] first.[/yellow]")
+        return
+
+    if not assigned_ids:
+        console.print(
+            "[yellow]No cluster assignments found.[/yellow]  "
+            "Run [bold]facetrace cluster <directory>[/bold] first."
+        )
+        return
+
+    table = Table(title="Identity Labels", box=box.ROUNDED)
+    table.add_column("Person #", justify="right", style="bold")
+    table.add_column("Label", style="green")
+    table.add_column("Faces", justify="right")
+
+    for cid in assigned_ids:
+        label_name = index.get("labels", {}).get(str(cid), "")
+        table.add_row(str(cid + 1), label_name or "[dim]—[/dim]", str(face_counts.get(cid, 0)))
+
+    if unclustered:
+        table.add_row("—", "[dim]Unclustered[/dim]", str(unclustered))
+
+    console.print(table)
+    console.print("\n[dim]Set a name:  [bold]facetrace label <dir> --set <num> <name>[/bold][/dim]")
+
+
+# ---------------------------------------------------------------------------
+# export-crops
+# ---------------------------------------------------------------------------
+
+
+@cli.command("export-crops")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.argument("output", type=click.Path(file_okay=False, path_type=Path), default=None, required=False)
+@click.option("--padding", default=30, show_default=True, help="Pixels to pad around each face crop.")
+@click.option("--eps", default=0.5, show_default=True, help="Clustering eps if no assignments exist yet.")
+@click.option(
+    "--format", "img_format",
+    default="JPEG", show_default=True,
+    type=click.Choice(["JPEG", "PNG"]),
+    help="Output image format.",
+)
+def export_crops(directory: Path, output: "Path | None", padding: int, eps: float, img_format: str):
+    """Crop and save every indexed face, organised into folders by identity.
+
+    OUTPUT defaults to <DIRECTORY>/face-crops/.
+    Runs clustering automatically if the index has no cluster assignments yet.
+    """
+    from PIL import Image as PilImage
+
+    from .recognizer import cluster_faces as run_cluster
+    from .storage import image_faces, index_path, load_index, person_name, save_cluster_assignments, save_index
+
+    if not index_path(directory).exists():
+        console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
+        return
+
+    index = load_index(directory)
+
+    # Auto-cluster if no assignments have been saved yet.
+    needs_cluster = all(
+        face.get("cluster_id") is None
+        for img_data in index["images"].values()
+        for face in image_faces(img_data)
+    )
+    if needs_cluster:
+        total_faces = sum(len(image_faces(v)) for v in index["images"].values())
+        if total_faces == 0:
+            console.print("[yellow]No faces in the index.[/yellow]")
+            return
+        console.print("[dim]No cluster assignments — running clustering first…[/dim]")
+        clusters = run_cluster(index, eps=eps)
+        save_cluster_assignments(index, clusters)
+        save_index(directory, index)
+
+    out_dir = output or (directory / "face-crops")
+    ext = ".jpg" if img_format == "JPEG" else ".png"
+    saved = errors = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        items = list(index["images"].items())
+        task = progress.add_task("Exporting crops…", total=len(items))
+
+        for img_path_str, img_data in items:
+            progress.update(task, advance=1, description=f"[cyan]{Path(img_path_str).name}[/cyan]")
+            faces = image_faces(img_data)
+            if not faces:
+                continue
+
+            try:
+                pil_img = PilImage.open(img_path_str).convert("RGB")
+                w, h = pil_img.size
+            except Exception as exc:
+                console.print(f"[red]Cannot open {Path(img_path_str).name}: {exc}[/red]")
+                errors += 1
+                continue
+
+            for i, face in enumerate(faces):
+                b = face["box"]
+                folder = person_name(index, face.get("cluster_id")).replace(" ", "_")
+                crop_dir = out_dir / folder
+                crop_dir.mkdir(parents=True, exist_ok=True)
+
+                crop = pil_img.crop((
+                    max(0, b["left"] - padding),
+                    max(0, b["top"] - padding),
+                    min(w, b["right"] + padding),
+                    min(h, b["bottom"] + padding),
+                ))
+                crop.save(crop_dir / f"{Path(img_path_str).stem}_face{i}{ext}", img_format)
+                saved += 1
+
+    lines = [f"[green]Saved[/green]:  {saved} crop(s)", f"[green]Output[/green]: {out_dir}"]
+    if errors:
+        lines.append(f"[red]Errors[/red]: {errors}")
+    console.print(Panel("\n".join(lines), title="[green]Export complete[/green]", border_style="green"))
+
+
+# ---------------------------------------------------------------------------
+# watch
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
+def watch(directory: Path, model: str):
+    """Watch DIRECTORY and auto-index new or modified images as they arrive.
+
+    Press Ctrl+C to stop.
+    """
+    try:
+        from watchdog.events import FileSystemEventHandler
+        from watchdog.observers import Observer
+    except ImportError:
+        raise SystemExit("watchdog is required:  pip install watchdog")
+
+    import time
+
+    from .detector import SUPPORTED_EXT, detect_faces, get_exif_date
+    from .storage import load_index, save_index, upsert_image
+
+    index = load_index(directory)
+
+    class _Handler(FileSystemEventHandler):
+        def on_created(self, event):
+            if not event.is_directory:
+                self._process(Path(event.src_path))
+
+        def on_modified(self, event):
+            if not event.is_directory:
+                self._process(Path(event.src_path))
+
+        def _process(self, path: Path):
+            if path.suffix.lower() not in SUPPORTED_EXT:
+                return
+            try:
+                faces = detect_faces(path, model=model)
+                upsert_image(index, str(path), faces, date=get_exif_date(path), mtime=path.stat().st_mtime)
+                save_index(directory, index)
+                face_str = f"[green]{len(faces)} face(s)[/green]" if faces else "[dim]no faces[/dim]"
+                console.print(f"[cyan]{path.name}[/cyan]  →  {face_str}")
+            except Exception as exc:
+                console.print(f"[red]Error[/red] {path.name}: {exc}")
+
+    observer = Observer()
+    observer.schedule(_Handler(), str(directory), recursive=True)
+    observer.start()
+    console.print(
+        Panel(
+            f"Watching [cyan]{directory}[/cyan]\nModel: [bold]{model}[/bold]   Press [bold]Ctrl+C[/bold] to stop.",
+            title="[green]Facetrace Watch[/green]",
+            border_style="green",
+        )
+    )
+
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        observer.stop()
+        observer.join()
+        console.print("\n[yellow]Watch stopped.[/yellow]")
 
 
 # ---------------------------------------------------------------------------

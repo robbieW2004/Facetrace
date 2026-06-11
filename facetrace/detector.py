@@ -4,12 +4,28 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
+from PIL.ExifTags import TAGS
 
 SUPPORTED_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
+
+# Resolve the numeric tag ID for DateTimeOriginal once at import time.
+_DATE_TAG_ID: int = next(k for k, v in TAGS.items() if v == "DateTimeOriginal")
 
 
 def find_images(directory: Path) -> list[Path]:
     return sorted(p for p in directory.rglob("*") if p.suffix.lower() in SUPPORTED_EXT)
+
+
+def get_exif_date(path: Path) -> "str | None":
+    """Return the EXIF DateTimeOriginal as an ISO-8601 string, or None."""
+    try:
+        exif = Image.open(path)._getexif()  # type: ignore[attr-defined]
+        if exif and _DATE_TAG_ID in exif:
+            raw = exif[_DATE_TAG_ID]  # "2023:06:01 14:30:00"
+            return raw[:10].replace(":", "-") + "T" + raw[11:]
+    except Exception:
+        pass
+    return None
 
 
 def _load_rgb(path: Path) -> np.ndarray:

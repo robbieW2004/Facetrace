@@ -4,12 +4,14 @@ from pathlib import Path
 
 import numpy as np
 
+from .storage import image_faces
+
 
 def find_matches(
     query_encodings: list[list[float]],
     index: dict,
     tolerance: float = 0.55,
-    exclude_path: Path | None = None,
+    exclude_path: "Path | None" = None,
 ) -> list[dict]:
     """
     For each query encoding find indexed faces within `tolerance` distance.
@@ -17,10 +19,11 @@ def find_matches(
     """
     best: dict[str, dict] = {}
 
-    for img_path, faces in index["images"].items():
+    for img_path, img_data in index["images"].items():
         if exclude_path and Path(img_path) == exclude_path:
             continue
-        for face in faces:
+        date = img_data.get("date") if isinstance(img_data, dict) else None
+        for face in image_faces(img_data):
             known = np.array(face["encoding"])
             for q in query_encodings:
                 dist = float(np.linalg.norm(np.array(q) - known))
@@ -30,6 +33,8 @@ def find_matches(
                             "image": img_path,
                             "distance": round(dist, 4),
                             "box": face["box"],
+                            "date": date,
+                            "cluster_id": face.get("cluster_id"),
                         }
 
     return sorted(best.values(), key=lambda x: x["distance"])
@@ -46,9 +51,16 @@ def cluster_faces(index: dict, eps: float = 0.5, min_samples: int = 1) -> dict[i
         raise SystemExit("scikit-learn is required: pip install scikit-learn")
 
     records = []
-    for img_path, faces in index["images"].items():
-        for i, face in enumerate(faces):
-            records.append({"image": img_path, "face_idx": i, "box": face["box"], "encoding": face["encoding"]})
+    for img_path, img_data in index["images"].items():
+        date = img_data.get("date") if isinstance(img_data, dict) else None
+        for i, face in enumerate(image_faces(img_data)):
+            records.append({
+                "image": img_path,
+                "face_idx": i,
+                "box": face["box"],
+                "encoding": face["encoding"],
+                "date": date,
+            })
 
     if not records:
         return {}
