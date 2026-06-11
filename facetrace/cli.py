@@ -530,8 +530,17 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
 @cli.command()
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
-def watch(directory: Path, model: str):
-    """Watch DIRECTORY and auto-index new or modified images as they arrive.
+@click.option(
+    "--tolerance",
+    default=0.55,
+    show_default=True,
+    help="Max distance to auto-assign a face to a known identity.",
+)
+def watch(directory: Path, model: str, tolerance: float):
+    """Watch DIRECTORY and auto-index and classify new or modified images.
+
+    Each detected face is immediately compared against existing named clusters
+    and assigned an identity if a match is found within --tolerance.
 
     Press Ctrl+C to stop.
     """
@@ -544,7 +553,8 @@ def watch(directory: Path, model: str):
     import time
 
     from .detector import SUPPORTED_EXT, detect_faces, get_exif_date
-    from .storage import load_index, save_index, upsert_image
+    from .recognizer import classify_face
+    from .storage import load_index, person_name, save_index, upsert_image
 
     index = load_index(directory)
 
@@ -562,19 +572,43 @@ def watch(directory: Path, model: str):
                 return
             try:
                 faces = detect_faces(path, model=model)
+
+                # Classify each face against known clusters before storing.
+                for face in faces:
+                    face["cluster_id"] = classify_face(face["encoding"], index, tolerance=tolerance)
+
                 upsert_image(index, str(path), faces, date=get_exif_date(path), mtime=path.stat().st_mtime)
                 save_index(directory, index)
-                face_str = f"[green]{len(faces)} face(s)[/green]" if faces else "[dim]no faces[/dim]"
-                console.print(f"[cyan]{path.name}[/cyan]  →  {face_str}")
+
+                if not faces:
+                    console.print(f"[cyan]{path.name}[/cyan]  →  [dim]no faces[/dim]")
+                else:
+                    names = ", ".join(
+                        f"[green]{person_name(index, f['cluster_id'])}[/green]"
+                        if f["cluster_id"] is not None
+                        else "[yellow]Unclustered[/yellow]"
+                        for f in faces
+                    )
+                    console.print(f"[cyan]{path.name}[/cyan]  →  {len(faces)} face(s): {names}")
             except Exception as exc:
                 console.print(f"[red]Error[/red] {path.name}: {exc}")
 
     observer = Observer()
     observer.schedule(_Handler(), str(directory), recursive=True)
     observer.start()
+
+    has_clusters = any(
+        face.get("cluster_id") is not None
+        for img_data in index["images"].values()
+        for face in (img_data.get("faces", []) if isinstance(img_data, dict) else img_data)
+    )
+    hint = "" if has_clusters else "\n[yellow]No clusters yet — run [bold]facetrace cluster[/bold] first for live classification.[/yellow]"
+
     console.print(
         Panel(
-            f"Watching [cyan]{directory}[/cyan]\nModel: [bold]{model}[/bold]   Press [bold]Ctrl+C[/bold] to stop.",
+            f"Watching [cyan]{directory}[/cyan]\n"
+            f"Model: [bold]{model}[/bold]   Tolerance: [bold]{tolerance}[/bold]   "
+            f"Press [bold]Ctrl+C[/bold] to stop.{hint}",
             title="[green]Facetrace Watch[/green]",
             border_style="green",
         )
@@ -589,6 +623,94 @@ def watch(directory: Path, model: str):
         observer.stop()
         observer.join()
         console.print("\n[yellow]Watch stopped.[/yellow]")
+
+
+# ---------------------------------------------------------------------------
+# classify
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option(
+    "--tolerance",
+    default=0.55,
+    show_default=True,
+    help="Max distance to assign a face to a known identity.",
+)
+@click.option("--all", "reclassify_all", is_flag=True, help="Re-classify every face, not just unassigned ones.")
+def classify(directory: Path, tolerance: float, reclassify_all: bool):
+    """Assign identities to unclassified faces using existing cluster anchors.
+
+    Compares each unassigned face against every already-clustered face in the
+    index and assigns the nearest cluster if it is within --tolerance.
+    Run [bold]facetrace cluster[/bold] at least once first to create the anchors.
+    """
+    from .recognizer import classify_face
+    from .storage import image_faces, index_path, load_index, person_name, save_index
+
+    if not index_path(directory).exists():
+        console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
+        return
+
+    index = load_index(directory)
+
+    # Collect faces that need classification.
+    targets = []
+    for img_path, img_data in index["images"].items():
+        for i, face in enumerate(image_faces(img_data)):
+            if reclassify_all or face.get("cluster_id") is None:
+                targets.append((img_path, i, face))
+
+    if not targets:
+        console.print("[green]All faces already classified.[/green]  Use [bold]--all[/bold] to reclassify.")
+        return
+
+    # Check that there are anchors (already-classified faces) to compare against.
+    anchors = sum(
+        1 for img_data in index["images"].values()
+        for face in image_faces(img_data)
+        if face.get("cluster_id") is not None
+    )
+    if anchors == 0:
+        console.print(
+            "[yellow]No cluster anchors found.[/yellow]  "
+            "Run [bold]facetrace cluster <directory>[/bold] first."
+        )
+        return
+
+    matched = unmatched = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("Classifying…", total=len(targets))
+
+        for img_path, face_idx, face in targets:
+            cid = classify_face(face["encoding"], index, tolerance=tolerance)
+            img_data = index["images"][img_path]
+            faces = image_faces(img_data)
+            faces[face_idx]["cluster_id"] = cid
+            if cid is not None:
+                matched += 1
+            else:
+                unmatched += 1
+            progress.update(task, advance=1, description=f"[cyan]{Path(img_path).name}[/cyan]")
+
+    save_index(directory, index)
+
+    lines = [
+        f"[bold]Faces processed[/bold]: {len(targets)}",
+        f"[green]Classified[/green]:       {matched}",
+    ]
+    if unmatched:
+        lines.append(f"[yellow]Unclustered[/yellow]:      {unmatched}  (no match within tolerance {tolerance})")
+    console.print(Panel("\n".join(lines), title="[green]Classification complete[/green]", border_style="green"))
 
 
 # ---------------------------------------------------------------------------

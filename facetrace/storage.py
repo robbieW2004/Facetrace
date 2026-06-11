@@ -64,8 +64,9 @@ def upsert_image(
     date: "str | None" = None,
     mtime: "float | None" = None,
 ) -> None:
+    # Merge default cluster_id=None but let callers override by including it in the face dict.
     index["images"][image_path] = {
-        "faces": [{**f, "cluster_id": None} for f in faces],
+        "faces": [{**{"cluster_id": None}, **f} for f in faces],
         "date": date,
         "mtime": mtime,
     }

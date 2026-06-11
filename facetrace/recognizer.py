@@ -1,4 +1,4 @@
-"""Face matching and identity clustering."""
+"""Face matching, identity clustering, and real-time classification."""
 
 from pathlib import Path
 
@@ -76,3 +76,32 @@ def cluster_faces(index: dict, eps: float = 0.5, min_samples: int = 1) -> dict[i
         clusters.setdefault(label, []).append(record)
 
     return clusters
+
+
+def classify_face(
+    encoding: list[float],
+    index: dict,
+    tolerance: float = 0.55,
+) -> "int | None":
+    """
+    Find the best matching cluster for a single face encoding.
+
+    Compares against every face that already has a cluster_id assigned.
+    Returns the cluster_id of the nearest neighbour if it is within
+    `tolerance`, otherwise None (unrecognised).
+    """
+    query = np.array(encoding)
+    best_dist = float("inf")
+    best_cluster: "int | None" = None
+
+    for img_data in index["images"].values():
+        for face in image_faces(img_data):
+            cid = face.get("cluster_id")
+            if cid is None or cid == -1:
+                continue
+            dist = float(np.linalg.norm(query - np.array(face["encoding"])))
+            if dist < best_dist:
+                best_dist = dist
+                best_cluster = cid
+
+    return best_cluster if best_dist <= tolerance else None
