@@ -1,5 +1,7 @@
 """Facetrace CLI — entry point for all commands."""
 
+import hashlib
+import threading
 from pathlib import Path
 
 import click
@@ -12,6 +14,13 @@ from rich.table import Table
 from . import __version__
 
 console = Console()
+
+_TOLERANCE_OPTION = dict(
+    default=0.55,
+    show_default=True,
+    type=click.FloatRange(0.0, 1.0),  # fix #10 — validate range on all tolerance options
+    help="Match threshold (0.0–1.0). Lower = stricter.",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -41,9 +50,13 @@ def cli():
 )
 @click.option("--force", is_flag=True, help="Re-scan images that are already indexed.")
 def scan(directory: Path, model: str, force: bool):
-    """Scan DIRECTORY and build a face index for all images found."""
+    """Scan DIRECTORY and build a face index for all images found.
+
+    Incremental by default: only new or modified images are processed.
+    Use [bold]--force[/bold] to re-scan everything.
+    """
     from .detector import detect_faces, find_images, get_exif_date
-    from .storage import load_index, save_index, upsert_image
+    from .storage import load_index, needs_rescan, save_index, upsert_image
 
     images = find_images(directory)
     if not images:
@@ -51,14 +64,14 @@ def scan(directory: Path, model: str, force: bool):
         return
 
     index = load_index(directory)
-    already_indexed = set(index["images"].keys())
 
-    to_scan = images if force else [p for p in images if str(p) not in already_indexed]
+    # fix #6 — check mtime so edited files are re-scanned without --force
+    to_scan = images if force else [p for p in images if needs_rescan(index, p)]
     skipped = len(images) - len(to_scan)
 
     if not to_scan:
         console.print(
-            f"[green]All {len(images)} image(s) already indexed.[/green]  "
+            f"[green]All {len(images)} image(s) already up to date.[/green]  "
             "Use [bold]--force[/bold] to re-scan."
         )
         return
@@ -100,7 +113,7 @@ def scan(directory: Path, model: str, force: bool):
         f"[bold]Faces found[/bold]: {total_faces}",
     ]
     if skipped:
-        lines.append(f"[dim]Skipped (cached): {skipped}[/dim]")
+        lines.append(f"[dim]Skipped (up to date): {skipped}[/dim]")
     if errors:
         lines.append(f"[red]Errors: {len(errors)}[/red]")
         for e in errors:
@@ -133,11 +146,8 @@ def info(directory: Path):
     total_images = len(images)
     total_faces = sum(len(image_faces(v)) for v in images.values())
     with_faces = sum(1 for v in images.values() if image_faces(v))
-
-    # Named identities
     named = {k: v for k, v in index.get("labels", {}).items() if v}
 
-    # Date range from EXIF
     dates = sorted(
         v["date"]
         for v in images.values()
@@ -209,7 +219,7 @@ def show(image: Path, model: str):
 @cli.command()
 @click.argument("image", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--tolerance", default=0.55, show_default=True, help="Match threshold (0.0–1.0). Lower = stricter.")
+@click.option("--tolerance", **_TOLERANCE_OPTION)
 @click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
 def match(image: Path, directory: Path, tolerance: float, model: str):
     """Find images in DIRECTORY whose faces match those in IMAGE.
@@ -275,8 +285,9 @@ def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
 
     Cluster assignments are saved to the index automatically so that
     [bold]label[/bold] and [bold]export-crops[/bold] can use them.
+    Named clusters keep their Person number across re-runs.
     """
-    from .recognizer import cluster_faces
+    from .recognizer import cluster_faces, remap_to_stable_ids, update_centroids
     from .storage import index_path, load_index, person_name, save_cluster_assignments, save_index
 
     if not index_path(directory).exists():
@@ -284,7 +295,10 @@ def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
         return
 
     index = load_index(directory)
-    clusters = cluster_faces(index, eps=eps, min_samples=min_samples)
+
+    # fix #8 — remap DBSCAN's arbitrary IDs to stable ones
+    raw = cluster_faces(index, eps=eps, min_samples=min_samples)
+    clusters = remap_to_stable_ids(raw, index)
 
     if not clusters:
         console.print("[yellow]No faces in the index.[/yellow]")
@@ -303,7 +317,6 @@ def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
         for f in faces:
             img_counts[f["image"]] = img_counts.get(f["image"], 0) + 1
 
-        # Date range
         dates = sorted(f["date"] for f in faces if f.get("date"))
         date_range = ""
         if dates:
@@ -333,7 +346,9 @@ def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
         )
 
     if not no_save:
-        save_cluster_assignments(index, {**named, -1: noise} if noise else named)
+        all_clusters = {**named, **({-1: noise} if noise else {})}
+        save_cluster_assignments(index, all_clusters)
+        update_centroids(index, named)  # persist centroids for stable remapping
         save_index(directory, index)
         console.print("[dim]Cluster assignments saved. Use [bold]facetrace label[/bold] to name identities.[/dim]")
 
@@ -345,20 +360,27 @@ def cluster(directory: Path, eps: float, min_samples: int, no_save: bool):
 
 @cli.command()
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--set", "set_pair", nargs=2, type=str, metavar="PERSON NAME",
-              help="Assign a name to a person number (e.g. --set 1 Alice).")
-@click.option("--clear", "clear_num", type=int, metavar="PERSON",
-              help="Remove the label for a person number.")
-def label(directory: Path, set_pair: "tuple[str, str] | None", clear_num: "int | None"):
+@click.option(
+    "--person", "person_num", type=int, metavar="N",
+    help="Person number to label (shown by 'facetrace label <dir>').",
+)
+@click.option(
+    "--name", "new_name", default=None, type=str, metavar="NAME",
+    # fix #9 — separate options so names with spaces work: --name "Alice Smith"
+    help="Name to assign to the person.",
+)
+@click.option("--clear", "clear_num", type=int, metavar="N", help="Remove the label for person N.")
+def label(directory: Path, person_num: "int | None", new_name: "str | None", clear_num: "int | None"):
     """View or edit identity labels for clustered faces.
 
     Run [bold]facetrace cluster[/bold] first to create person numbers.
 
     \b
     Examples:
-      facetrace label ./photos                  # list all identities
-      facetrace label ./photos --set 1 Alice    # name Person 1 'Alice'
-      facetrace label ./photos --clear 1        # remove the label
+      facetrace label ./photos                           # list all identities
+      facetrace label ./photos --person 1 --name Alice  # name Person 1
+      facetrace label ./photos --person 1 --name "Alice Smith"
+      facetrace label ./photos --clear 1                # remove the label
     """
     from .storage import image_faces, index_path, load_index, save_index, set_label, person_name
 
@@ -368,16 +390,14 @@ def label(directory: Path, set_pair: "tuple[str, str] | None", clear_num: "int |
 
     index = load_index(directory)
 
-    if set_pair:
-        num_str, name = set_pair
-        try:
-            num = int(num_str)
-        except ValueError:
-            console.print(f"[red]PERSON must be a number, got '{num_str}'[/red]")
+    if person_num is not None:
+        if new_name is None:
+            console.print("[red]--name is required when using --person.[/red]  "
+                          "Example: --person 1 --name Alice")
             return
-        set_label(index, num - 1, name)
+        set_label(index, person_num - 1, new_name)
         save_index(directory, index)
-        console.print(f"[green]Person {num} labelled as '{name}'.[/green]")
+        console.print(f"[green]Person {person_num} labelled as '{new_name}'.[/green]")
         return
 
     if clear_num is not None:
@@ -420,7 +440,7 @@ def label(directory: Path, set_pair: "tuple[str, str] | None", clear_num: "int |
         table.add_row("—", "[dim]Unclustered[/dim]", str(unclustered))
 
     console.print(table)
-    console.print("\n[dim]Set a name:  [bold]facetrace label <dir> --set <num> <name>[/bold][/dim]")
+    console.print("\n[dim]Set a name:  [bold]facetrace label <dir> --person <N> --name <name>[/bold][/dim]")
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +451,8 @@ def label(directory: Path, set_pair: "tuple[str, str] | None", clear_num: "int |
 @cli.command("export-crops")
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.argument("output", type=click.Path(file_okay=False, path_type=Path), default=None, required=False)
-@click.option("--padding", default=30, show_default=True, help="Pixels to pad around each face crop.")
+@click.option("--padding", default=30, show_default=True,
+              type=click.IntRange(0), help="Pixels to pad around each face crop.")
 @click.option("--eps", default=0.5, show_default=True, help="Clustering eps if no assignments exist yet.")
 @click.option(
     "--format", "img_format",
@@ -456,7 +477,6 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
 
     index = load_index(directory)
 
-    # Auto-cluster if no assignments have been saved yet.
     needs_cluster = all(
         face.get("cluster_id") is None
         for img_data in index["images"].values()
@@ -475,6 +495,7 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
     out_dir = output or (directory / "face-crops")
     ext = ".jpg" if img_format == "JPEG" else ".png"
     saved = errors = 0
+    seen_dirs: set[Path] = set()  # avoid repeated mkdir syscalls
 
     with Progress(
         SpinnerColumn(),
@@ -501,11 +522,19 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
                 errors += 1
                 continue
 
+            # fix #7 — include a short path hash so same-named files in different dirs
+            # don't overwrite each other in the output folder
+            path_hash = hashlib.md5(img_path_str.encode()).hexdigest()[:6]
+
             for i, face in enumerate(faces):
                 b = face["box"]
                 folder = person_name(index, face.get("cluster_id")).replace(" ", "_")
                 crop_dir = out_dir / folder
-                crop_dir.mkdir(parents=True, exist_ok=True)
+
+                # fix — create directory once per unique path, not once per face
+                if crop_dir not in seen_dirs:
+                    crop_dir.mkdir(parents=True, exist_ok=True)
+                    seen_dirs.add(crop_dir)
 
                 crop = pil_img.crop((
                     max(0, b["left"] - padding),
@@ -513,7 +542,8 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
                     min(w, b["right"] + padding),
                     min(h, b["bottom"] + padding),
                 ))
-                crop.save(crop_dir / f"{Path(img_path_str).stem}_face{i}{ext}", img_format)
+                filename = f"{Path(img_path_str).stem}_{path_hash}_face{i}{ext}"
+                crop.save(crop_dir / filename, img_format)
                 saved += 1
 
     lines = [f"[green]Saved[/green]:  {saved} crop(s)", f"[green]Output[/green]: {out_dir}"]
@@ -530,12 +560,7 @@ def export_crops(directory: Path, output: "Path | None", padding: int, eps: floa
 @cli.command()
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--model", default="hog", show_default=True, type=click.Choice(["hog", "cnn"]))
-@click.option(
-    "--tolerance",
-    default=0.55,
-    show_default=True,
-    help="Max distance to auto-assign a face to a known identity.",
-)
+@click.option("--tolerance", **_TOLERANCE_OPTION)
 def watch(directory: Path, model: str, tolerance: float):
     """Watch DIRECTORY and auto-index and classify new or modified images.
 
@@ -553,10 +578,19 @@ def watch(directory: Path, model: str, tolerance: float):
     import time
 
     from .detector import SUPPORTED_EXT, detect_faces, get_exif_date
-    from .recognizer import classify_face
-    from .storage import load_index, person_name, save_index, upsert_image
+    from .recognizer import build_anchor_matrix, classify_face
+    from .storage import image_faces, load_index, person_name, save_index, upsert_image
 
     index = load_index(directory)
+
+    # fix #2 — shared mutable state protected by a lock; watchdog dispatches on its own thread
+    # fix #5 — pre-build anchor matrix so classify_face is O(M) not O(M) pure-Python per face
+    lock = threading.Lock()
+    state = {
+        "anchors": None,
+        "anchor_ids": None,
+    }
+    state["anchors"], state["anchor_ids"] = build_anchor_matrix(index)
 
     class _Handler(FileSystemEventHandler):
         def on_created(self, event):
@@ -570,28 +604,44 @@ def watch(directory: Path, model: str, tolerance: float):
         def _process(self, path: Path):
             if path.suffix.lower() not in SUPPORTED_EXT:
                 return
+
+            # Face detection is slow and reads no shared state — run outside lock.
             try:
                 faces = detect_faces(path, model=model)
-
-                # Classify each face against known clusters before storing.
-                for face in faces:
-                    face["cluster_id"] = classify_face(face["encoding"], index, tolerance=tolerance)
-
-                upsert_image(index, str(path), faces, date=get_exif_date(path), mtime=path.stat().st_mtime)
-                save_index(directory, index)
-
-                if not faces:
-                    console.print(f"[cyan]{path.name}[/cyan]  →  [dim]no faces[/dim]")
-                else:
-                    names = ", ".join(
-                        f"[green]{person_name(index, f['cluster_id'])}[/green]"
-                        if f["cluster_id"] is not None
-                        else "[yellow]Unclustered[/yellow]"
-                        for f in faces
-                    )
-                    console.print(f"[cyan]{path.name}[/cyan]  →  {len(faces)} face(s): {names}")
+                date = get_exif_date(path)
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = None
             except Exception as exc:
-                console.print(f"[red]Error[/red] {path.name}: {exc}")
+                console.print(f"[red]Detection error[/red] {path.name}: {exc}")
+                return
+
+            # Classify + write under the lock to avoid lost updates.
+            with lock:
+                for face in faces:
+                    face["cluster_id"] = classify_face(
+                        face["encoding"], index, tolerance=tolerance,
+                        anchors=state["anchors"], anchor_ids=state["anchor_ids"],
+                    )
+                upsert_image(index, str(path), faces, date=date, mtime=mtime)
+                try:
+                    save_index(directory, index)
+                except Exception as exc:
+                    console.print(f"[red]Save error[/red] {path.name}: {exc}")
+                # Rebuild anchor matrix so the next event sees the new face.
+                state["anchors"], state["anchor_ids"] = build_anchor_matrix(index)
+
+            if not faces:
+                console.print(f"[cyan]{path.name}[/cyan]  →  [dim]no faces[/dim]")
+            else:
+                names = ", ".join(
+                    f"[green]{person_name(index, f['cluster_id'])}[/green]"
+                    if f["cluster_id"] is not None
+                    else "[yellow]Unclustered[/yellow]"
+                    for f in faces
+                )
+                console.print(f"[cyan]{path.name}[/cyan]  →  {len(faces)} face(s): {names}")
 
     observer = Observer()
     observer.schedule(_Handler(), str(directory), recursive=True)
@@ -600,9 +650,12 @@ def watch(directory: Path, model: str, tolerance: float):
     has_clusters = any(
         face.get("cluster_id") is not None
         for img_data in index["images"].values()
-        for face in (img_data.get("faces", []) if isinstance(img_data, dict) else img_data)
+        for face in image_faces(img_data)
     )
-    hint = "" if has_clusters else "\n[yellow]No clusters yet — run [bold]facetrace cluster[/bold] first for live classification.[/yellow]"
+    hint = (
+        "" if has_clusters
+        else "\n[yellow]No clusters yet — run [bold]facetrace cluster[/bold] first for live classification.[/yellow]"
+    )
 
     console.print(
         Panel(
@@ -632,12 +685,7 @@ def watch(directory: Path, model: str, tolerance: float):
 
 @cli.command()
 @click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option(
-    "--tolerance",
-    default=0.55,
-    show_default=True,
-    help="Max distance to assign a face to a known identity.",
-)
+@click.option("--tolerance", **_TOLERANCE_OPTION)
 @click.option("--all", "reclassify_all", is_flag=True, help="Re-classify every face, not just unassigned ones.")
 def classify(directory: Path, tolerance: float, reclassify_all: bool):
     """Assign identities to unclassified faces using existing cluster anchors.
@@ -646,8 +694,8 @@ def classify(directory: Path, tolerance: float, reclassify_all: bool):
     index and assigns the nearest cluster if it is within --tolerance.
     Run [bold]facetrace cluster[/bold] at least once first to create the anchors.
     """
-    from .recognizer import classify_face
-    from .storage import image_faces, index_path, load_index, person_name, save_index
+    from .recognizer import build_anchor_matrix, classify_face
+    from .storage import image_faces, index_path, load_index, save_index
 
     if not index_path(directory).exists():
         console.print("[yellow]No index found.[/yellow]  Run [bold]facetrace scan <directory>[/bold] first.")
@@ -655,7 +703,6 @@ def classify(directory: Path, tolerance: float, reclassify_all: bool):
 
     index = load_index(directory)
 
-    # Collect faces that need classification.
     targets = []
     for img_path, img_data in index["images"].items():
         for i, face in enumerate(image_faces(img_data)):
@@ -666,13 +713,9 @@ def classify(directory: Path, tolerance: float, reclassify_all: bool):
         console.print("[green]All faces already classified.[/green]  Use [bold]--all[/bold] to reclassify.")
         return
 
-    # Check that there are anchors (already-classified faces) to compare against.
-    anchors = sum(
-        1 for img_data in index["images"].values()
-        for face in image_faces(img_data)
-        if face.get("cluster_id") is not None
-    )
-    if anchors == 0:
+    # fix #5 — build anchor matrix once; each classify_face call is then O(M) numpy
+    anchors, anchor_ids = build_anchor_matrix(index)
+    if anchors.shape[0] == 0:
         console.print(
             "[yellow]No cluster anchors found.[/yellow]  "
             "Run [bold]facetrace cluster <directory>[/bold] first."
@@ -692,14 +735,13 @@ def classify(directory: Path, tolerance: float, reclassify_all: bool):
         task = progress.add_task("Classifying…", total=len(targets))
 
         for img_path, face_idx, face in targets:
-            cid = classify_face(face["encoding"], index, tolerance=tolerance)
-            img_data = index["images"][img_path]
-            faces = image_faces(img_data)
-            faces[face_idx]["cluster_id"] = cid
-            if cid is not None:
-                matched += 1
-            else:
-                unmatched += 1
+            cid = classify_face(
+                face["encoding"], index, tolerance=tolerance,
+                anchors=anchors, anchor_ids=anchor_ids,
+            )
+            image_faces(index["images"][img_path])[face_idx]["cluster_id"] = cid
+            matched += cid is not None
+            unmatched += cid is None
             progress.update(task, advance=1, description=f"[cyan]{Path(img_path).name}[/cyan]")
 
     save_index(directory, index)
@@ -711,6 +753,46 @@ def classify(directory: Path, tolerance: float, reclassify_all: bool):
     if unmatched:
         lines.append(f"[yellow]Unclustered[/yellow]:      {unmatched}  (no match within tolerance {tolerance})")
     console.print(Panel("\n".join(lines), title="[green]Classification complete[/green]", border_style="green"))
+
+
+# ---------------------------------------------------------------------------
+# prune  (fix #11 — remove stale index entries for deleted files)
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
+@click.option("--dry-run", is_flag=True, help="Preview what would be removed without modifying the index.")
+def prune(directory: Path, dry_run: bool):
+    """Remove index entries for image files that no longer exist on disk."""
+    from .storage import index_path, load_index, save_index
+
+    if not index_path(directory).exists():
+        console.print("[yellow]No index found.[/yellow]")
+        return
+
+    index = load_index(directory)
+    stale = [p for p in index["images"] if not Path(p).exists()]
+
+    if not stale:
+        console.print("[green]No stale entries — index is clean.[/green]")
+        return
+
+    noun = "entry" if len(stale) == 1 else "entries"
+    for p in stale:
+        console.print(f"  [dim]• {p}[/dim]")
+
+    if dry_run:
+        console.print(
+            f"\n[yellow]{len(stale)} stale {noun} would be removed.[/yellow]  "
+            "Run without [bold]--dry-run[/bold] to apply."
+        )
+        return
+
+    for p in stale:
+        del index["images"][p]
+    save_index(directory, index)
+    console.print(f"\n[green]Removed {len(stale)} stale {noun}.[/green]")
 
 
 # ---------------------------------------------------------------------------

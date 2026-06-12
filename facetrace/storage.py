@@ -1,6 +1,8 @@
 """Persistent face index stored as a JSON file alongside the image directory."""
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 INDEX_FILENAME = ".facetrace_index.json"
@@ -43,7 +45,21 @@ def load_index(directory: Path) -> dict:
 
 
 def save_index(directory: Path, index: dict) -> None:
-    index_path(directory).write_text(json.dumps(index, indent=2))
+    """Atomically write the index so a crash never leaves a corrupt file."""
+    target = index_path(directory)
+    # Write to a sibling temp file then rename — rename() is atomic on POSIX.
+    fd, tmp_str = tempfile.mkstemp(dir=directory, prefix=".facetrace_", suffix=".tmp")
+    tmp = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(index, fh, indent=2)
+        tmp.replace(target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -64,12 +80,28 @@ def upsert_image(
     date: "str | None" = None,
     mtime: "float | None" = None,
 ) -> None:
-    # Merge default cluster_id=None but let callers override by including it in the face dict.
+    # Default cluster_id=None but preserve it when the caller has already set one.
     index["images"][image_path] = {
         "faces": [{**{"cluster_id": None}, **f} for f in faces],
         "date": date,
         "mtime": mtime,
     }
+
+
+def needs_rescan(index: dict, path: Path) -> bool:
+    """Return True if path is absent from the index or the file has been modified."""
+    img_data = index["images"].get(str(path))
+    if not img_data:
+        return True
+    if not isinstance(img_data, dict):
+        return True  # v1 record has no mtime
+    stored_mtime = img_data.get("mtime")
+    if stored_mtime is None:
+        return True
+    try:
+        return path.stat().st_mtime > stored_mtime + 1.0
+    except OSError:
+        return True
 
 
 def all_face_records(index: dict) -> list[dict]:
