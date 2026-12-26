@@ -813,3 +813,91 @@ def clear(directory: Path):
         console.print(f"[green]Index deleted:[/green] {p}")
     else:
         console.print("[yellow]No index found — nothing to delete.[/yellow]")
+
+
+# ---------------------------------------------------------------------------
+# recover
+# ---------------------------------------------------------------------------
+
+
+@cli.command()
+@click.argument("paths", nargs=-1, required=True, type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--output", "-o",
+    default="recovered",
+    show_default=True,
+    type=click.Path(file_okay=False, path_type=Path),
+    help="Folder for the recovered images and the gallery.",
+)
+@click.option(
+    "--reference", "-r",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Undamaged photo from the same camera. Helps when headers are lost. Repeatable.",
+)
+@click.option(
+    "--width",
+    type=click.IntRange(min=16),
+    help="Image width in pixels for files without a header, if the measured width is wrong.",
+)
+@click.option(
+    "--format", "image_format",
+    default="jpg",
+    show_default=True,
+    type=click.Choice(["jpg", "png"]),
+    help="Format of the recovered images. png is lossless but large.",
+)
+@click.option("--workers", type=click.IntRange(min=1), help="Parallel processes. Default: up to 4.")
+@click.option("--all", "everything", is_flag=True, help="Try every file, not only likely images.")
+@click.option("--open/--no-open", "show", default=True, help="Open the gallery in the browser.")
+def recover(paths, output, reference, width, image_format, workers, everything, show):
+    """Repair broken image files in PATHS and show them in a gallery.
+
+    Made for files carved by Autopsy or PhotoRec: missing headers or ends,
+    foreign data in the middle, lost tables. Input files are never changed.
+    """
+    from .salvage.batch import find_files
+    from .salvage.batch import recover as run
+    from .salvage.bitstream import HAVE_NUMBA
+
+    target = output.resolve()
+    for path in paths:
+        if path.resolve() == target or target in path.resolve().parents:
+            raise click.UsageError(f"{path} is inside the output folder. Choose another --output.")
+
+    files = find_files(paths, output, everything)
+    if not files:
+        console.print("[yellow]No image files found.[/yellow]  Use [bold]--all[/bold] to try every file.")
+        return
+    if not HAVE_NUMBA:
+        console.print("[yellow]numba is not installed, so this will be very slow.[/yellow]")
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("Recovering", total=len(files))
+        rows, gallery = run(
+            files, output, reference, width, image_format, workers,
+            on_row=lambda _row: progress.advance(task),
+        )
+
+    counts = {}
+    for row in rows:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    labels = [
+        ("repaired", "Repaired", "green"),
+        ("partial", "Partly recovered", "yellow"),
+        ("preview", "Only a preview left", "cyan"),
+        ("failed", "Nothing recoverable", "red"),
+        ("intact", "Already fine", "dim"),
+    ]
+    lines = [f"[{color}]{label}[/{color}]: {counts[key]}" for key, label, color in labels if key in counts]
+    console.print(Panel("\n".join(lines), title="Recovery complete", border_style="green"))
+    console.print("Gallery:", str(gallery.resolve()), markup=False, highlight=False, soft_wrap=True)
+    if show:
+        click.launch(gallery.resolve().as_uri())
