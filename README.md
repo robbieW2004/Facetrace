@@ -82,6 +82,39 @@ Tune the clustering distance (default `0.5`):
 facetrace cluster ~/Photos --eps 0.45
 ```
 
+### Recover broken images
+
+Repair damaged image files, such as those carved from an SD card by Autopsy or PhotoRec, and view them in a gallery:
+
+```bash
+facetrace recover ~/Case/carved
+```
+
+The result goes to a folder named `recovered` with the images, `index.html` (the gallery) and `report.csv` (status, SHA 256 of every source file, notes). The input files are only read. This command does not need dlib or face-recognition.
+
+If the headers are gone, an undamaged photo from the same camera improves the result a lot. Healthy files in the input folder are used for this automatically. Others can be added:
+
+```bash
+facetrace recover ~/Case/carved --reference good_photo.jpg
+```
+
+If an image without a header comes out slanted, the measured width is wrong. Set it by hand:
+
+```bash
+facetrace recover broken.jpg --width 4000
+```
+
+| Damage | What happens |
+|--------|--------------|
+| End missing | Everything up to the cut is shown |
+| Start or header missing | Tables come from another photo or the JPEG standard, the width is measured from the content |
+| Another file's data in the middle | Foreign sectors are cut out and the image is rejoined, or the readable pieces are placed separately |
+| Main image overwritten | The embedded preview or thumbnail is extracted |
+| PNG with bad checksums, header or end | The pixel data is unpacked up to the damage and a clean file is built |
+| RAW photo | The embedded JPEG preview is extracted, the RAW data itself is not decoded |
+
+Not covered: HEIC and AVIF image data, progressive JPEG without a header, and PNG files whose pixel data has lost its start. A file whose sectors were fully overwritten contains no image anymore.
+
 ### Clear the index
 
 ```bash
