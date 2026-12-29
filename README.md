@@ -102,3 +102,22 @@ facetrace clear ~/Photos
 |------|-------|----------|-------|
 | `hog` (default) | Fast | Good | Runs on CPU |
 | `cnn` | Slow | Excellent | Use with a GPU for reasonable speed |
+
+## TIFF viewer
+
+`tiffviewer/tiffviewer.html` is a separate app that shows `.tif` and `.tiff` files in the browser. It is a single file: open it by double clicking, no installation or server needed. Files are read locally and are never uploaded.
+
+- Several files at once, multiple pages with thumbnails, zoom, pan, rotate, contrast, pixel values and all TIFF tags
+- 1 to 64 bits per channel, integer and floating point; grey, RGB, palette, CMYK, YCbCr and Lab; strips, tiles, planar data and BigTIFF
+- Compression: none, PackBits, LZW, Deflate, Zstandard, JPEG, WebP and CCITT fax (RLE, Group 3, Group 4)
+- Not supported: JPEG 2000, LZMA, LERC, LogLuv and raw camera data in DNG. ICC profiles are not applied, so CMYK colours are an approximation
+
+| Key | Action |
+|-----|--------|
+| `O` | Open files |
+| `+` `-` `0` `1` | Zoom in, zoom out, fit, actual size |
+| Left and right arrow | Previous and next page |
+| `R` | Rotate a quarter turn |
+| `I` | Contrast and details |
+
+The source is in `tiffviewer/src`. After a change, run `python tiffviewer/build.py` to rebuild the file and `python tiffviewer/test.py` to compare the decoder with Pillow, tifffile and imagecodecs.
